@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.agents/
+
+*.log
+ssh-tunnel-debug.log
+session-notes-*.md

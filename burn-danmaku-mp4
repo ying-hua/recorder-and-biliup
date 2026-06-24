@@ -1,0 +1,941 @@
+#!/usr/bin/env python3
+import argparse
+import bisect
+import json
+import math
+import pathlib
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+import xml.etree.ElementTree as ET
+
+
+BASE_DIR = pathlib.Path("/opt/danmaku-burner")
+FFMPEG = BASE_DIR / "bin" / "ffmpeg"
+FFPROBE = BASE_DIR / "bin" / "ffprobe"
+FONTS_DIR = BASE_DIR / "fonts"
+FONT_NAME = "Noto Sans CJK SC"
+MP4_VIDEO_TRACK_TIMESCALE = "16000"
+CURRENT_FFMPEG = None
+CURRENT_SIGNAL = None
+
+
+def die(message, code=1):
+    print(f"error: {message}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def run_capture(cmd):
+    return subprocess.run(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+
+
+def probe_media(path):
+    cmd = [
+        str(FFPROBE),
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=width,height,duration,codec_name:format=duration",
+        "-of",
+        "json",
+        str(path),
+    ]
+    proc = run_capture(cmd)
+    if proc.returncode != 0:
+        die(f"ffprobe failed for {path}\n{proc.stderr.strip()}")
+
+    data = json.loads(proc.stdout or "{}")
+    stream = (data.get("streams") or [{}])[0]
+    fmt = data.get("format") or {}
+    width = int(stream.get("width") or 1920)
+    height = int(stream.get("height") or 1080)
+    codec = stream.get("codec_name") or ""
+
+    duration = stream.get("duration") or fmt.get("duration") or 0
+    try:
+        duration = float(duration)
+    except (TypeError, ValueError):
+        duration = 0.0
+
+    return {"width": width, "height": height, "duration": duration, "codec": codec}
+
+
+def probe_video(path):
+    info = probe_media(path)
+    return info["width"], info["height"], info["duration"]
+
+
+def ass_time(seconds):
+    seconds = max(0.0, float(seconds))
+    centis = int(round(seconds * 100))
+    h, rem = divmod(centis, 3600 * 100)
+    m, rem = divmod(rem, 60 * 100)
+    s, cs = divmod(rem, 100)
+    return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
+
+
+def ass_color(rgb_value):
+    value = int(rgb_value) & 0xFFFFFF
+    r = (value >> 16) & 0xFF
+    g = (value >> 8) & 0xFF
+    b = value & 0xFF
+    return f"&H{b:02X}{g:02X}{r:02X}&"
+
+
+def clean_text(text):
+    text = text or ""
+    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", text)
+    text = text.replace("\\", "\\\\")
+    text = text.replace("{", "\\{").replace("}", "\\}")
+    return text.replace("\r\n", r"\N").replace("\n", r"\N").strip()
+
+
+def estimate_width(text, font_size):
+    units = 0.0
+    for ch in text:
+        width = unicodedata.east_asian_width(ch)
+        if width in ("W", "F"):
+            units += 1.0
+        elif ch.isspace():
+            units += 0.35
+        else:
+            units += 0.58
+    return max(24, int(math.ceil(units * font_size)))
+
+
+def scaled_size(xml_size, video_height):
+    try:
+        size = float(xml_size)
+    except (TypeError, ValueError):
+        size = 25.0
+    scaled = int(round(size * video_height / 540.0))
+    return max(18, min(72, scaled))
+
+
+def parse_danmaku_xml(path):
+    try:
+        root = ET.parse(path).getroot()
+    except ET.ParseError as exc:
+        die(f"failed to parse XML {path}: {exc}")
+
+    items = []
+    for node in root.iter("d"):
+        raw = node.attrib.get("p", "")
+        parts = raw.split(",")
+        if len(parts) < 4:
+            continue
+        try:
+            start = float(parts[0])
+            mode = int(float(parts[1]))
+            size = float(parts[2])
+            color = int(float(parts[3]))
+        except ValueError:
+            continue
+
+        text = clean_text("".join(node.itertext()))
+        if not text:
+            continue
+        items.append({"start": start, "mode": mode, "size": size, "color": color, "text": text})
+
+    items.sort(key=lambda item: item["start"])
+    return items
+
+
+def pick_lane(lane_until, start):
+    for index, until in enumerate(lane_until):
+        if until <= start:
+            return index
+    return min(range(len(lane_until)), key=lambda index: lane_until[index])
+
+
+def build_ass(items, width, height, duration, scroll_duration, static_duration):
+    base_size = max(24, min(52, int(round(height / 24))))
+    lane_height = max(26, int(base_size * 1.35))
+    top_margin = max(12, int(height * 0.04))
+    side_margin = max(20, int(width * 0.012))
+
+    scroll_area = max(lane_height, int(height * 0.78))
+    scroll_lanes = max(1, scroll_area // lane_height)
+    static_lanes = max(1, int(height * 0.22) // lane_height)
+
+    scroll_until = [0.0] * scroll_lanes
+    top_until = [0.0] * static_lanes
+    bottom_until = [0.0] * static_lanes
+
+    lines = [
+        "[Script Info]",
+        "ScriptType: v4.00+",
+        "WrapStyle: 2",
+        "ScaledBorderAndShadow: yes",
+        f"PlayResX: {width}",
+        f"PlayResY: {height}",
+        "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
+        "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+        f"Style: Default,{FONT_NAME},{base_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H64000000,"
+        "0,0,0,0,100,100,0,0,1,2,0,7,20,20,20,1",
+        "",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ]
+
+    max_end = duration if duration > 0 else None
+    for item in items:
+        start = item["start"]
+        mode = item["mode"]
+        font_size = scaled_size(item["size"], height)
+        color = ass_color(item["color"])
+        text = item["text"]
+
+        if mode == 5:
+            visible = static_duration
+            end = start + visible
+            lane = pick_lane(top_until, start)
+            top_until[lane] = end
+            y = top_margin + lane * lane_height
+            override = rf"{{\an8\fs{font_size}\bord2\shad0\c{color}\pos({width // 2},{y})}}"
+        elif mode == 4:
+            visible = static_duration
+            end = start + visible
+            lane = pick_lane(bottom_until, start)
+            bottom_until[lane] = end
+            y = height - top_margin - lane * lane_height
+            override = rf"{{\an2\fs{font_size}\bord2\shad0\c{color}\pos({width // 2},{y})}}"
+        else:
+            visible = scroll_duration
+            end = start + visible
+            lane = pick_lane(scroll_until, start)
+            scroll_until[lane] = end
+            y = top_margin + lane * lane_height
+            text_width = estimate_width(text, font_size)
+            if mode == 6:
+                x1 = -text_width - side_margin
+                x2 = width + side_margin
+            else:
+                x1 = width + side_margin
+                x2 = -text_width - side_margin
+            override = rf"{{\an4\fs{font_size}\bord2\shad0\c{color}\move({x1},{y},{x2},{y})}}"
+
+        if max_end is not None:
+            end = min(end, max_end + 2)
+        if end <= start:
+            continue
+
+        lines.append(
+            f"Dialogue: 0,{ass_time(start)},{ass_time(end)},Default,,0,0,0,,{override}{text}"
+        )
+
+    return "\n".join(lines) + "\n"
+
+
+def filter_escape(path):
+    value = str(path)
+    for old, new in [
+        ("\\", "\\\\"),
+        (":", "\\:"),
+        ("'", "\\'"),
+        (",", "\\,"),
+        ("[", "\\["),
+        ("]", "\\]"),
+    ]:
+        value = value.replace(old, new)
+    return value
+
+
+def fmt_seconds(seconds):
+    return f"{max(0.0, float(seconds)):.3f}"
+
+
+def print_burn_summary(duration, burn_duration, interval_count=None):
+    duration = max(0.0, float(duration))
+    burn_duration = max(0.0, float(burn_duration))
+    coverage = burn_duration / duration if duration > 0 else 0.0
+    if interval_count is None:
+        print(f"Burn  : {fmt_seconds(burn_duration)}s, {coverage:.1%}")
+    else:
+        print(f"Burn  : {interval_count} intervals, {fmt_seconds(burn_duration)}s, {coverage:.1%}")
+
+
+def concat_list_line(path):
+    escaped = str(path).replace("'", "'\\''")
+    return f"file '{escaped}'\n"
+
+
+def forward_shutdown_signal(signum, frame):
+    global CURRENT_SIGNAL
+    CURRENT_SIGNAL = signum
+    proc = CURRENT_FFMPEG
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
+
+signal.signal(signal.SIGTERM, forward_shutdown_signal)
+signal.signal(signal.SIGINT, forward_shutdown_signal)
+
+
+def run_ffmpeg(cmd, label):
+    global CURRENT_FFMPEG, CURRENT_SIGNAL
+    print(f"\n[{label}]")
+    CURRENT_SIGNAL = None
+    proc = subprocess.Popen(cmd, text=True)
+    CURRENT_FFMPEG = proc
+    shutdown_started = None
+    try:
+        while True:
+            try:
+                returncode = proc.wait(timeout=0.2)
+                break
+            except subprocess.TimeoutExpired:
+                if CURRENT_SIGNAL is None:
+                    continue
+                if shutdown_started is None:
+                    shutdown_started = time.time()
+                elif time.time() - shutdown_started > 3:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+        if CURRENT_SIGNAL is not None:
+            raise SystemExit(128 + int(CURRENT_SIGNAL))
+        if returncode != 0:
+            raise RuntimeError(f"{label} failed with exit code {returncode}")
+    finally:
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        CURRENT_FFMPEG = None
+
+
+def merged_danmaku_intervals(items, video_duration, interval_duration, merge_gap):
+    intervals = []
+    for item in items:
+        start = max(0.0, float(item["start"]))
+        if video_duration > 0 and start >= video_duration:
+            continue
+        end = start + interval_duration
+        if video_duration > 0:
+            end = min(end, video_duration)
+        if end > start:
+            intervals.append((start, end))
+
+    intervals.sort()
+    merged = []
+    for start, end in intervals:
+        if not merged or start > merged[-1][1] + merge_gap:
+            merged.append([start, end])
+        else:
+            merged[-1][1] = max(merged[-1][1], end)
+    return [(start, end) for start, end in merged]
+
+
+def probe_keyframes(path, duration):
+    cmd = [
+        str(FFPROBE),
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-skip_frame",
+        "nokey",
+        "-show_entries",
+        "frame=best_effort_timestamp_time,pkt_pts_time",
+        "-of",
+        "json",
+        str(path),
+    ]
+    proc = run_capture(cmd)
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffprobe keyframe scan failed\n{proc.stderr.strip()}")
+
+    data = json.loads(proc.stdout or "{}")
+    keyframes = [0.0]
+    for frame in data.get("frames") or []:
+        value = frame.get("best_effort_timestamp_time") or frame.get("pkt_pts_time")
+        try:
+            timestamp = float(value)
+        except (TypeError, ValueError):
+            continue
+        if 0 <= timestamp <= duration + 1:
+            keyframes.append(timestamp)
+    if duration > 0:
+        keyframes.append(duration)
+    return sorted(set(round(item, 3) for item in keyframes))
+
+
+def align_intervals_to_keyframes(intervals, keyframes, duration, merge_gap):
+    if not keyframes:
+        return intervals
+
+    aligned = []
+    for start, end in intervals:
+        left = 0.0
+        for keyframe in keyframes:
+            if keyframe <= start + 0.001:
+                left = keyframe
+            else:
+                break
+
+        right = duration
+        for keyframe in keyframes:
+            if keyframe >= end - 0.001:
+                right = keyframe
+                break
+
+        left = max(0.0, min(left, duration))
+        right = max(left, min(right, duration))
+        if right > left:
+            aligned.append((left, right))
+
+    merged = []
+    for start, end in sorted(aligned):
+        if not merged or start > merged[-1][1] + merge_gap:
+            merged.append([start, end])
+        else:
+            merged[-1][1] = max(merged[-1][1], end)
+    return [(start, end) for start, end in merged]
+
+
+def clean_intervals_from_dirty(duration, dirty_intervals, min_duration):
+    clean = []
+    cursor = 0.0
+    eps = 0.001
+    for start, end in sorted(dirty_intervals):
+        start = max(0.0, min(start, duration))
+        end = max(0.0, min(end, duration))
+        if start - cursor >= min_duration - eps:
+            clean.append((cursor, start))
+        cursor = max(cursor, end)
+    if duration - cursor >= min_duration - eps:
+        clean.append((cursor, duration))
+    return clean
+
+
+def align_clean_intervals_to_keyframes(clean_intervals, keyframes, duration, min_duration):
+    if not keyframes:
+        return clean_intervals
+
+    aligned = []
+    eps = 0.001
+    for start, end in clean_intervals:
+        left_index = bisect.bisect_left(keyframes, start - eps)
+        right_index = bisect.bisect_right(keyframes, end + eps) - 1
+        if left_index >= len(keyframes) or right_index < 0:
+            continue
+
+        left = max(0.0, min(keyframes[left_index], duration))
+        right = max(0.0, min(keyframes[right_index], duration))
+        if left < start - eps:
+            next_index = left_index + 1
+            if next_index >= len(keyframes):
+                continue
+            left = max(0.0, min(keyframes[next_index], duration))
+        if right > end + eps:
+            prev_index = right_index - 1
+            if prev_index < 0:
+                continue
+            right = max(0.0, min(keyframes[prev_index], duration))
+
+        if right - left >= min_duration - eps:
+            aligned.append((left, right))
+
+    return aligned
+
+
+def burn_intervals_from_clean(duration, clean_intervals):
+    burn = []
+    cursor = 0.0
+    eps = 0.001
+    for start, end in sorted(clean_intervals):
+        start = max(0.0, min(start, duration))
+        end = max(0.0, min(end, duration))
+        if start > cursor + eps:
+            burn.append((cursor, start))
+        cursor = max(cursor, end)
+    if duration > cursor + eps:
+        burn.append((cursor, duration))
+    return burn
+
+
+def split_segments(duration, dirty_intervals):
+    segments = []
+    cursor = 0.0
+    eps = 0.001
+    for start, end in dirty_intervals:
+        start = max(0.0, min(start, duration))
+        end = max(0.0, min(end, duration))
+        if start > cursor + eps:
+            segments.append({"kind": "copy", "start": cursor, "end": start})
+        if end > start + eps:
+            segments.append({"kind": "burn", "start": start, "end": end})
+        cursor = max(cursor, end)
+    if duration > cursor + eps:
+        segments.append({"kind": "copy", "start": cursor, "end": duration})
+    return segments
+
+
+def segment_items(items, segment_start, segment_end, interval_duration):
+    selected = []
+    for item in items:
+        item_start = float(item["start"])
+        item_end = item_start + interval_duration
+        if item_start < segment_end and item_end > segment_start:
+            copied = dict(item)
+            copied["start"] = max(0.0, item_start - segment_start)
+            selected.append(copied)
+    return selected
+
+
+def burn_full(input_path, output_path, items, width, height, duration, args, tmp_dir):
+    print_burn_summary(duration, duration, 1 if duration > 0 else 0)
+
+    ass_path = pathlib.Path(tmp_dir) / f"{input_path.stem}.ass"
+    ass_path.write_text(
+        build_ass(items, width, height, duration, args.scroll_duration, args.static_duration),
+        encoding="utf-8",
+    )
+
+    vf = f"ass=filename='{filter_escape(ass_path)}':fontsdir='{filter_escape(FONTS_DIR)}'"
+    cmd = [
+        str(FFMPEG),
+        "-hide_banner",
+        "-y" if args.overwrite else "-n",
+        "-i",
+        str(input_path),
+        "-vf",
+        vf,
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a?",
+        "-c:v",
+        "libx264",
+        "-preset",
+        args.preset,
+        "-crf",
+        str(args.crf),
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        args.audio_bitrate,
+        "-video_track_timescale",
+        MP4_VIDEO_TRACK_TIMESCALE,
+        "-movflags",
+        "+faststart",
+        str(output_path),
+    ]
+    run_ffmpeg(cmd, "full burn")
+
+    if args.keep_ass:
+        saved_ass = output_path.with_suffix(".ass")
+        shutil.copy2(ass_path, saved_ass)
+        print(f"ASS   : {saved_ass}")
+
+
+def remux_to_mp4(input_path, output_path, args):
+    cmd = [
+        str(FFMPEG),
+        "-hide_banner",
+        "-y" if args.overwrite else "-n",
+        "-fflags",
+        "+genpts",
+        "-i",
+        str(input_path),
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a?",
+        "-c",
+        "copy",
+        "-avoid_negative_ts",
+        "make_zero",
+        "-video_track_timescale",
+        MP4_VIDEO_TRACK_TIMESCALE,
+        "-movflags",
+        "+faststart",
+        str(output_path),
+    ]
+    run_ffmpeg(cmd, "remux only")
+
+
+def make_smart_output(input_path, output_path, items, media, dirty_intervals, args, tmp_dir):
+    width = media["width"]
+    height = media["height"]
+    duration = media["duration"]
+
+    clean_intervals = clean_intervals_from_dirty(
+        duration,
+        dirty_intervals,
+        args.min_clean_copy_duration,
+    )
+    clean_duration = sum(end - start for start, end in clean_intervals)
+    clean_coverage = clean_duration / duration if duration > 0 else 0.0
+    print(
+        "Clean : "
+        f"{len(clean_intervals)} intervals >= {fmt_seconds(args.min_clean_copy_duration)}s, "
+        f"{fmt_seconds(clean_duration)}s, {clean_coverage:.1%}"
+    )
+    if not clean_intervals:
+        print("No long no-danmaku gap found; using full burn.")
+        return False
+
+    source_mp4 = pathlib.Path(tmp_dir) / "source.mp4"
+    remux_to_mp4(input_path, source_mp4, argparse.Namespace(**{**vars(args), "overwrite": True}))
+
+    keyframes = probe_keyframes(source_mp4, duration)
+    aligned_clean_intervals = align_clean_intervals_to_keyframes(
+        clean_intervals,
+        keyframes,
+        duration,
+        args.min_clean_copy_duration,
+    )
+    aligned_clean_duration = sum(end - start for start, end in aligned_clean_intervals)
+    aligned_clean_coverage = aligned_clean_duration / duration if duration > 0 else 0.0
+    print(
+        "Copy  : "
+        f"{len(aligned_clean_intervals)} keyframe-aligned clean intervals, "
+        f"{fmt_seconds(aligned_clean_duration)}s, {aligned_clean_coverage:.1%}"
+    )
+    if not aligned_clean_intervals:
+        print("No long no-danmaku gap survived keyframe alignment; using full burn.")
+        return False
+
+    burn_intervals = burn_intervals_from_clean(duration, aligned_clean_intervals)
+    burn_duration = sum(end - start for start, end in burn_intervals)
+    print_burn_summary(duration, burn_duration, len(burn_intervals))
+    segments = split_segments(duration, burn_intervals)
+    part_paths = []
+    for index, segment in enumerate(segments):
+        start = segment["start"]
+        end = segment["end"]
+        seg_duration = end - start
+        part_path = pathlib.Path(tmp_dir) / f"part-{index:05d}.mp4"
+        part_paths.append(part_path)
+
+        common = [
+            str(FFMPEG),
+            "-hide_banner",
+            "-y",
+            "-ss",
+            fmt_seconds(start),
+            "-t",
+            fmt_seconds(seg_duration),
+            "-i",
+            str(source_mp4),
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a?",
+        ]
+
+        if segment["kind"] == "copy":
+            cmd = common + [
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-b:a",
+                args.audio_bitrate,
+                "-avoid_negative_ts",
+                "make_zero",
+                "-video_track_timescale",
+                MP4_VIDEO_TRACK_TIMESCALE,
+                "-movflags",
+                "+faststart",
+                str(part_path),
+            ]
+            run_ffmpeg(cmd, f"copy segment {index + 1}/{len(segments)} {fmt_seconds(start)}-{fmt_seconds(end)}")
+        else:
+            ass_path = pathlib.Path(tmp_dir) / f"segment-{index:05d}.ass"
+            local_items = segment_items(items, start, end, args.interval_duration)
+            ass_path.write_text(
+                build_ass(local_items, width, height, seg_duration, args.scroll_duration, args.static_duration),
+                encoding="utf-8",
+            )
+            vf = f"ass=filename='{filter_escape(ass_path)}':fontsdir='{filter_escape(FONTS_DIR)}'"
+            cmd = common + [
+                "-vf",
+                vf,
+                "-c:v",
+                "libx264",
+                "-preset",
+                args.preset,
+                "-crf",
+                str(args.crf),
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                args.audio_bitrate,
+                "-avoid_negative_ts",
+                "make_zero",
+                "-video_track_timescale",
+                MP4_VIDEO_TRACK_TIMESCALE,
+                "-movflags",
+                "+faststart",
+                str(part_path),
+            ]
+            run_ffmpeg(cmd, f"burn segment {index + 1}/{len(segments)} {fmt_seconds(start)}-{fmt_seconds(end)}")
+
+    list_path = pathlib.Path(tmp_dir) / "concat.txt"
+    list_path.write_text(
+        "".join(concat_list_line(path) for path in part_paths),
+        encoding="utf-8",
+    )
+    cmd = [
+        str(FFMPEG),
+        "-hide_banner",
+        "-y" if args.overwrite else "-n",
+        "-fflags",
+        "+genpts",
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+        str(list_path),
+        "-map",
+        "0",
+        "-c",
+        "copy",
+        "-video_track_timescale",
+        MP4_VIDEO_TRACK_TIMESCALE,
+        "-movflags",
+        "+faststart",
+        str(output_path),
+    ]
+    run_ffmpeg(cmd, "concat segments")
+    return True
+
+
+def convert(args):
+    for dependency in (FFMPEG, FFPROBE):
+        if not dependency.exists():
+            die(f"missing dependency: {dependency}")
+
+    flv_path = pathlib.Path(args.input_flv).expanduser()
+    if not flv_path.is_absolute():
+        die("input flv path must be an absolute path")
+    if not flv_path.exists():
+        die(f"input flv not found: {flv_path}")
+    if not flv_path.is_file():
+        die(f"input path is not a file: {flv_path}")
+
+    xml_path = flv_path.with_suffix(".xml")
+    if not xml_path.exists():
+        die(f"matching XML not found: {xml_path}")
+
+    output_path = pathlib.Path(args.output).expanduser() if args.output else flv_path.with_name(f"{flv_path.stem}.burned.mp4")
+    if not output_path.is_absolute():
+        output_path = pathlib.Path.cwd() / output_path
+    if output_path.exists() and not args.overwrite:
+        die(f"output already exists, pass --overwrite to replace it: {output_path}")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    media = probe_media(flv_path)
+    width = media["width"]
+    height = media["height"]
+    duration = media["duration"]
+    items = parse_danmaku_xml(xml_path)
+    dirty_intervals = merged_danmaku_intervals(
+        items,
+        duration,
+        args.interval_duration,
+        args.merge_gap,
+    )
+    dirty_duration = sum(end - start for start, end in dirty_intervals)
+    coverage = dirty_duration / duration if duration > 0 else 1.0
+
+    print(f"Input : {flv_path}")
+    print(f"XML   : {xml_path}")
+    print(f"Size  : {width}x{height}")
+    print(f"Codec : {media['codec'] or 'unknown'}")
+    print(f"Length: {fmt_seconds(duration)}s")
+    print(f"Items : {len(items)}")
+    print(f"Dirty : {len(dirty_intervals)} intervals, {fmt_seconds(dirty_duration)}s, {coverage:.1%}")
+    print(f"Mode  : {args.burn_mode}")
+    print(f"Output: {output_path}")
+
+    with tempfile.TemporaryDirectory(prefix="danmaku-burner-") as tmp_dir:
+        try:
+            if not items:
+                print_burn_summary(duration, 0.0, 0)
+                print("No danmaku items found; remuxing without re-encoding.")
+                remux_to_mp4(flv_path, output_path, args)
+            elif args.burn_mode == "full":
+                burn_full(flv_path, output_path, items, width, height, duration, args, tmp_dir)
+            else:
+                smart_reason = None
+                if duration <= 0:
+                    smart_reason = "unknown duration"
+                elif media["codec"] not in ("h264", "avc1"):
+                    smart_reason = f"video codec {media['codec'] or 'unknown'} is not h264"
+
+                if smart_reason:
+                    print(f"Smart burn skipped: {smart_reason}; using full burn.")
+                    burn_full(flv_path, output_path, items, width, height, duration, args, tmp_dir)
+                else:
+                    if not make_smart_output(flv_path, output_path, items, media, dirty_intervals, args, tmp_dir):
+                        burn_full(flv_path, output_path, items, width, height, duration, args, tmp_dir)
+        except RuntimeError as exc:
+            if args.burn_mode == "smart":
+                die(str(exc))
+            print(f"Smart burn failed: {exc}; falling back to full burn.")
+            if output_path.exists():
+                output_path.unlink()
+            burn_full(flv_path, output_path, items, width, height, duration, args, tmp_dir)
+
+    if not output_path.exists() or output_path.stat().st_size <= 0:
+        die("output was not created")
+
+    print(f"Done  : {output_path}")
+
+
+def self_test(args):
+    work_dir = pathlib.Path("/tmp/danmaku-burner-self-test")
+    if work_dir.exists():
+        shutil.rmtree(work_dir)
+    work_dir.mkdir(parents=True)
+    flv = work_dir / "sample.flv"
+    xml = work_dir / "sample.xml"
+    output = work_dir / "sample.burned.mp4"
+
+    make_video = [
+        str(FFMPEG),
+        "-hide_banner",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:s=640x360:d=45",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=880:duration=45",
+        "-c:v",
+        "libx264",
+        "-g",
+        "25",
+        "-keyint_min",
+        "25",
+        "-sc_threshold",
+        "0",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-f",
+        "flv",
+        str(flv),
+    ]
+    proc = subprocess.run(make_video, text=True)
+    if proc.returncode != 0:
+        die("self-test failed while creating sample flv")
+
+    xml.write_text(
+        '<i><d p="5.0,1,25,16777215,0,0,0,0">hello sparse danmaku</d></i>',
+        encoding="utf-8",
+    )
+
+    args.input_flv = str(flv)
+    args.output = str(output)
+    args.overwrite = True
+    args.burn_mode = "smart"
+    convert(args)
+    if not output.exists() or output.stat().st_size <= 0:
+        die("self-test output was not created")
+    print(f"Self-test output: {output}")
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(
+        description="Burn Bilibili XML danmaku from a matching .xml file into an MP4 from a .flv input."
+    )
+    parser.add_argument("input_flv", nargs="?", help="absolute path to the .flv file")
+    parser.add_argument("-o", "--output", help="output mp4 path, defaults to <input>.burned.mp4")
+    parser.add_argument("--overwrite", action="store_true", help="replace the output file if it already exists")
+    parser.add_argument("--keep-ass", action="store_true", help="save the generated .ass next to the output mp4")
+    parser.add_argument("--crf", type=int, default=18, help="x264 CRF quality, lower is better and larger; default: 18")
+    parser.add_argument("--preset", default="medium", help="x264 preset; default: medium")
+    parser.add_argument("--audio-bitrate", default="192k", help="AAC audio bitrate; default: 192k")
+    parser.add_argument("--scroll-duration", type=float, default=8.0, help="scrolling comment duration in seconds")
+    parser.add_argument("--static-duration", type=float, default=8.0, help="top/bottom comment duration in seconds")
+    parser.add_argument(
+        "--burn-mode",
+        choices=("auto", "smart", "full"),
+        default="auto",
+        help="auto uses segmented smart burn when sparse, smart forces it when possible, full re-encodes the whole video",
+    )
+    parser.add_argument(
+        "--interval-duration",
+        type=float,
+        default=8.0,
+        help="seconds each XML danmaku is assumed to occupy for smart interval calculation; default: 8",
+    )
+    parser.add_argument(
+        "--merge-gap",
+        type=float,
+        default=0.0,
+        help="merge raw danmaku intervals separated by this many seconds before clean-gap detection; default: 0",
+    )
+    parser.add_argument(
+        "--min-clean-copy-duration",
+        type=float,
+        default=30.0,
+        help="copy no-danmaku gaps at least this long instead of burning them; default: 30",
+    )
+    parser.add_argument(
+        "--smart-max-coverage",
+        type=float,
+        default=0.60,
+        help="legacy compatibility option; no longer used by auto mode",
+    )
+    parser.add_argument(
+        "--smart-max-intervals",
+        type=int,
+        default=180,
+        help="legacy compatibility option; no longer used by auto mode",
+    )
+    parser.add_argument("--self-test", action="store_true", help="run a short end-to-end conversion test")
+    args = parser.parse_args(argv)
+    if args.interval_duration <= 0:
+        parser.error("--interval-duration must be greater than 0")
+    if args.merge_gap < 0:
+        parser.error("--merge-gap must be greater than or equal to 0")
+    if args.min_clean_copy_duration <= 0:
+        parser.error("--min-clean-copy-duration must be greater than 0")
+    if not 0 < args.smart_max_coverage <= 1:
+        parser.error("--smart-max-coverage must be within (0, 1]")
+    if args.smart_max_intervals <= 0:
+        parser.error("--smart-max-intervals must be greater than 0")
+    if not args.self_test and not args.input_flv:
+        parser.error("input_flv is required unless --self-test is used")
+    return args
+
+
+def main(argv=None):
+    args = parse_args(argv or sys.argv[1:])
+    if args.self_test:
+        self_test(args)
+    else:
+        convert(args)
+
+
+if __name__ == "__main__":
+    main()

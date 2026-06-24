@@ -96,6 +96,31 @@ class MergeTests(unittest.TestCase):
             parts = merger.partition_session(items, threshold)
             self.assertEqual([len(part) for part in parts], [3])
 
+    def test_session_below_minimum_is_output_by_default(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "merged"
+            output.mkdir()
+            items = [segment(root, i, [0, 100], []) for i in range(2)]
+            threshold = merger.estimated_size(items) + 1
+
+            result = merger.process_session(
+                items,
+                output,
+                threshold,
+                False,
+                False,
+            )
+
+            self.assertTrue(result)
+            self.assertEqual(len(list(output.glob("*.flv"))), 1)
+            self.assertEqual(len(list(output.glob("*.xml"))), 1)
+            self.assertEqual(len(list(output.glob("*.manifest.json"))), 1)
+
+    def test_allow_small_session_argument_is_removed(self):
+        with self.assertRaises(SystemExit):
+            merger.parse_args(["--allow-small-session"])
+
     def test_recent_fragment_blocks_the_connected_session(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

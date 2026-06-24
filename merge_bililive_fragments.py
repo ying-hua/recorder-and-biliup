@@ -452,7 +452,6 @@ def process_session(
     session: Sequence[Segment],
     output_dir: Path,
     minimum_bytes: int,
-    allow_small_session: bool,
     force: bool,
     dry_run: bool,
 ) -> bool:
@@ -472,12 +471,6 @@ def process_session(
             f"estimated {format_mb(estimated_size(part))}"
         )
 
-    if total_size < minimum_bytes and not allow_small_session:
-        print(
-            f"SKIP: whole session is below {format_mb(minimum_bytes)}; "
-            "use --allow-small-session to output it"
-        )
-        return True
     if dry_run:
         return True
     if existing_manifest_matches(manifest, expected_signature):
@@ -612,7 +605,6 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--min-size-mb", type=float, default=1000.0)
     parser.add_argument("--max-gap-minutes", type=float, default=30.0)
     parser.add_argument("--settle-seconds", type=int, default=300)
-    parser.add_argument("--allow-small-session", action="store_true")
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     return parser.parse_args(argv)
@@ -662,7 +654,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                         session,
                         output_dir,
                         minimum_bytes,
-                        args.allow_small_session,
                         args.force,
                         args.dry_run,
                     )
